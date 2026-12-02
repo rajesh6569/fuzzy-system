@@ -1285,14 +1285,51 @@ kbd {
   opacity: 0;
 }
 
-/* Off-screen host for the invisible Turnstile widget. */
+/* ---------- Turnstile panel (inside the install card) ---------- */
+.ts-panel {
+  margin-top: 10px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--inset);
+  animation: fade-in .25s var(--ease);
+}
+
+.ts-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+.ts-panel-head svg { flex: none; color: var(--accent); }
+
+.ts-panel-by {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: .03em;
+  text-transform: none;
+  color: var(--text-faint);
+  opacity: .75;
+}
+
+/* The widget needs a real, on-screen box of roughly this size. */
 .ts-slot {
-  position: fixed;
-  top: 0;
-  left: -9999px;
-  width: 1px;
-  height: 1px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 65px;
   overflow: hidden;
+}
+
+@keyframes fade-in {
+  from { opacity: 0; transform: translateY(-3px); }
+  to { opacity: 1; transform: none; }
 }
 
 [data-delay="1"] { --reveal-delay: 60ms; }
@@ -1419,6 +1456,16 @@ kbd {
               <span id="cmd-note" class="cmd-note">Node.js 18+ required</span>
               <span class="cmd-hint"><kbd>⏎</kbd> or click to copy</span>
             </div>
+          </div>
+
+          <!-- Turnstile lives right under the command, in plain sight -->
+          <div class="ts-panel" id="ts-panel" hidden>
+            <div class="ts-panel-head">
+              <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M8 .5 2 3v5c0 3.6 2.6 6.3 6 7.5 3.4-1.2 6-3.9 6-7.5V3L8 .5Zm3.3 5.2a.8.8 0 0 1 0 1.1l-3.8 3.8a.8.8 0 0 1-1.1 0L4.7 8.9a.8.8 0 1 1 1.1-1.1l1.2 1.2 3.2-3.2a.8.8 0 0 1 1.1-.1Z"/></svg>
+              <span>Browser check</span>
+              <span class="ts-panel-by">Cloudflare Turnstile</span>
+            </div>
+            <div class="ts-slot" id="ts-slot"></div>
           </div>
 
           <!-- Error / retry state -->
@@ -1675,6 +1722,8 @@ kbd {
     retry: $('#retry'),
     challenge: $('#install-challenge'),
     turnstileSlot: $('#turnstile-slot'),
+    tsPanel: $('#ts-panel'),
+    tsSlot: $('#ts-slot'),
     toast: $('#toast'),
     toastText: $('#toast-text'),
     themeToggle: $('#theme-toggle'),
@@ -1958,17 +2007,32 @@ self.onmessage = function (ev) {
     return turnstilePromise;
   }
 
-  async function runTurnstile({ interactive = false, container = null, timeout = 25000 } = {}) {
+  async function runTurnstile({ interactive = false, container = null, timeout = 30000 } = {}) {
     const turnstile = await loadTurnstile();
     return new Promise((resolve, reject) => {
       let settled = false;
-      const host = container || document.createElement('div');
-      if (!container) {
-        host.className = 'ts-slot';
-        document.body.appendChild(host);
+      let widgetId = null;
+
+      // The panel inside the card is the default home for the widget: it has a
+      // real size and is on screen, which Cloudflare requires. A hidden or
+      // zero-size container makes the challenge stall silently.
+      const usingPanel = !container && !!els.tsSlot;
+      const host = container || els.tsSlot || document.createElement('div');
+
+      if (usingPanel && els.tsPanel) {
+        els.tsSlot.replaceChildren();
+        els.tsPanel.hidden = false;
       }
 
-      const cleanup = () => { if (!container && host.parentNode) host.parentNode.removeChild(host); };
+      const cleanup = () => {
+        // Drop the widget instance as well: otherwise Cloudflare keeps a stale
+        // one around and logs "Cannot find Widget cf-chl-widget-…".
+        try { if (widgetId !== null) turnstile.remove(widgetId); } catch (_) { /* ignore */ }
+        if (usingPanel && els.tsPanel) {
+          els.tsPanel.hidden = true;
+          els.tsSlot.replaceChildren();
+        }
+      };
       const finish = (fn, value) => {
         if (settled) return;
         settled = true;
@@ -1978,14 +2042,13 @@ self.onmessage = function (ev) {
       };
       const timer = setTimeout(() => finish(reject, new Error('turnstile_timeout')), timeout);
 
-      let widgetId;
       try {
         widgetId = turnstile.render(host, {
           sitekey: CONFIG.turnstileKey,
           action: 'install',
           theme: document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark',
-          appearance: interactive ? 'always' : 'interaction-only',
-          execution: interactive ? 'render' : 'execute',
+          // Always visible: people should see that a human check is happening.
+          appearance: 'always',
           size: 'flexible',
           language: (navigator.language || 'en').slice(0, 2),
           callback: (token) => finish(resolve, token),
@@ -1995,10 +2058,6 @@ self.onmessage = function (ev) {
       } catch (err) {
         finish(reject, err);
         return;
-      }
-
-      if (!interactive && typeof turnstile.execute === 'function') {
-        try { turnstile.execute(widgetId); } catch (err) { finish(reject, err); }
       }
     });
   }
