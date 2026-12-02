@@ -2074,49 +2074,51 @@ self.onmessage = function (ev) {
     return data;
   }
 
+  // Local development only: the real Turnstile key is bound to the production
+  // hostname, so on localhost it can never pass. Fall back to proof-of-work
+  // there, and only there.
+  const DEV_API = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(CONFIG.api);
+
   async function acquireToken(onStatus) {
-    // Layer 1 — Turnstile (invisible/managed, no user friction in the normal case)
-    if (CONFIG.turnstileKey) {
-      try {
-        onStatus('Verifying your browser…');
-        const turnstileToken = await runTurnstile();
-        const session = await requestSession({ turnstileToken });
-        return { token: session.token, method: 'Turnstile' };
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 429) throw err;
-        if (err instanceof ApiError && err.status === 403) throw err;
-        console.warn('[project] Turnstile path unavailable, falling back:', err && err.message);
-      }
+    // Turnstile is the only way in. No passed human check — no command.
+    if (!CONFIG.turnstileKey) {
+      throw new ApiError('turnstile_not_configured', 0, { error: 'turnstile_not_configured' });
     }
 
-    // Layer 2 — proof of work: costs real CPU per request, no third party needed
+    onStatus('Waiting for the browser check…');
+
+    let turnstileToken = null;
     try {
-      const challenge = await api('/v1/challenge');
-      if (!challenge || typeof challenge.challenge !== 'string') throw new Error('bad_challenge');
-
-      const solution = await solveProofOfWork(
-        challenge.challenge,
-        Number(challenge.difficulty) || 16,
-        (progress) => onStatus(`Verifying your browser… ${Math.round(progress * 100)}%`)
-      );
-
-      const session = await requestSession({
-        pow: { challenge: challenge.challenge, nonce: solution.nonce },
-      });
-      return { token: session.token, method: 'proof-of-work' };
+      turnstileToken = await runTurnstile();
     } catch (err) {
-      if (err instanceof ApiError) throw err;
-
-      // Layer 3 — ask the visitor to solve an interactive challenge explicitly
-      if (CONFIG.turnstileKey && els.challenge) {
-        setState('verifying', 'One quick human check…');
-        els.challenge.hidden = false;
-        const manualToken = await runTurnstile({ interactive: true, container: els.turnstileSlot });
-        const session = await requestSession({ turnstileToken: manualToken });
-        return { token: session.token, method: 'Turnstile' };
+      console.warn('[project] browser check not passed:', err && err.message);
+      if (!DEV_API) {
+        throw new ApiError('turnstile_not_passed', 403, {
+          error: 'turnstile_not_passed',
+          reason: err && err.message,
+        });
       }
-      throw err;
     }
+
+    if (turnstileToken) {
+      const session = await requestSession({ turnstileToken });
+      return { token: session.token, method: 'Turnstile' };
+    }
+
+    // dev-only path
+    const challenge = await api('/v1/challenge');
+    if (!challenge || typeof challenge.challenge !== 'string') throw new Error('bad_challenge');
+
+    const solution = await solveProofOfWork(
+      challenge.challenge,
+      Number(challenge.difficulty) || 16,
+      (progress) => onStatus(`Dev check… ${Math.round(progress * 100)}%`)
+    );
+
+    const session = await requestSession({
+      pow: { challenge: challenge.challenge, nonce: solution.nonce },
+    });
+    return { token: session.token, method: 'proof-of-work (dev)' };
   }
 
   /* ------------------------------------------------------------------ *
@@ -2331,6 +2333,16 @@ self.onmessage = function (ev) {
       };
     }
     if (status === 401 || status === 403) {
+      const code = `${(err && err.message) || ''}|${(err && err.payload && err.payload.error) || ''}`;
+
+      if (/turnstile_(not_passed|required|failed|expired)/.test(code)) {
+        return {
+          state: 'blocked',
+          text: 'Human check required',
+          detail: 'Pass the Cloudflare check above, then press Retry to load the command.',
+        };
+      }
+
       return {
         state: 'blocked',
         text: 'Verification failed',
